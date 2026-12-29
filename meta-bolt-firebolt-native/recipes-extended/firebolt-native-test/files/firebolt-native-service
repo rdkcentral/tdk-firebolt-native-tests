@@ -1,0 +1,142 @@
+#!/bin/sh
+##########################################################################
+# If not stated otherwise in this file or this component's Licenses.txt
+# file the following copyright and licenses apply:
+#
+# Copyright 2026 RDK Management
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+##########################################################################
+
+# Entry point of the com.rdkcentral.fireboltnative bolt package.
+#
+# The platform launches this app with the firebolt permission and puts the
+# session URL for this app instance in FIREBOLT_ENDPOINT. firebolt-native reads
+# that variable itself.
+#
+#   /data/platform.yaml  runtime-editable test configuration
+#   /data/module.config  modules=<list|all> and tests=<list|all>; defaults to all
+#   FIREBOLT_NATIVE_LOG    file that receives the test output
+#                          (default: /data/firebolt-native-execution.log)
+
+LOG="${FIREBOLT_NATIVE_LOG:-/data/firebolt-native-execution.log}"
+
+fail() {
+    echo "ERROR: $*" >&2
+    exit 1
+}
+
+echo "firebolt-native-service: FIREBOLT_ENDPOINT=${FIREBOLT_ENDPOINT:-<not set>}"
+
+# The platform injects an endpoint on the host's loopback, which is not
+# reachable from the container network. Dobby forwards <gateway>:<port> to the
+# host's 127.0.0.1:<port>, so point the endpoint at the container's gateway.
+gateway_ip() {
+    hex=$(awk '$2 == "00000000" { print $3; exit }' /proc/net/route 2>/dev/null)
+    [ -n "${hex}" ] || return 1
+    printf '%d.%d.%d.%d\n' "0x$(echo "${hex}" | cut -c7-8)" "0x$(echo "${hex}" | cut -c5-6)" \
+        "0x$(echo "${hex}" | cut -c3-4)" "0x$(echo "${hex}" | cut -c1-2)"
+}
+
+case "${FIREBOLT_ENDPOINT:-}" in
+    ws://127.0.0.1:*|ws://localhost:*)
+        gw=$(gateway_ip || echo "${FIREBOLT_NATIVE_GATEWAY:-100.64.11.1}")
+        FIREBOLT_ENDPOINT=$(echo "${FIREBOLT_ENDPOINT}" | sed -e "s#^ws://127\.0\.0\.1:#ws://${gw}:#" -e "s#^ws://localhost:#ws://${gw}:#")
+        export FIREBOLT_ENDPOINT
+        echo "firebolt-native-service: using container-reachable FIREBOLT_ENDPOINT=${FIREBOLT_ENDPOINT}"
+        ;;
+esac
+
+if [ -z "${FIREBOLT_ENDPOINT:-}" ]; then
+    echo "ERROR: FIREBOLT_ENDPOINT is not set" >&2
+    exit 1
+fi
+
+export FIREBOLT_ENDPOINT
+MODULES=all
+TESTS=all
+MODULES_SEEN=0
+TESTS_SEEN=0
+if [ -e /data/module.config ]; then
+    [ -f /data/module.config ] && [ -r /data/module.config ] \
+        || fail "/data/module.config is not a readable file"
+    while IFS= read -r line || [ -n "$line" ]; do
+        line=$(printf '%s' "$line" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+        case "$line" in
+            ''|\#*) continue ;;
+            *=*) ;;
+            *) fail "expected modules=... or tests=... in /data/module.config" ;;
+        esac
+        key=$(printf '%s' "${line%%=*}" | sed 's/[[:space:]]*$//')
+        value=$(printf '%s' "${line#*=}" | sed 's/^[[:space:]]*//')
+        case "$key" in
+            modules)
+                [ "$MODULES_SEEN" = 0 ] || fail "duplicate modules entry in /data/module.config"
+                MODULES=$value
+                MODULES_SEEN=1
+                ;;
+            tests)
+                [ "$TESTS_SEEN" = 0 ] || fail "duplicate tests entry in /data/module.config"
+                TESTS=$value
+                TESTS_SEEN=1
+                ;;
+            *) fail "unknown key '$key' in /data/module.config" ;;
+        esac
+    done < /data/module.config
+fi
+
+case "$MODULES" in
+    ''|,*|*,|*,,*|*[!A-Za-z0-9_,.-]*) fail "invalid modules selection in /data/module.config" ;;
+esac
+if [ "$MODULES" != all ]; then
+    case "$TESTS" in
+        ''|,*|*,|*,,*|*[!A-Za-z0-9_,.-]*) fail "invalid tests selection in /data/module.config" ;;
+    esac
+fi
+
+CONFIG_FILE=/data/platform.yaml
+if [ ! -r "${CONFIG_FILE}" ]; then
+    echo "ERROR: required config file ${CONFIG_FILE} is missing or unreadable" >&2
+    exit 1
+fi
+
+set --
+if [ "$MODULES" = all ]; then
+    set -- --all
+else
+    set -- "--module=${MODULES}"
+    if [ "$TESTS" != all ]; then
+        set -- "$@" "--test=${TESTS}"
+    fi
+fi
+
+set -- "$@" --config "${CONFIG_FILE}"
+{
+    echo "____________________________________________________________________________"
+    if [ -f /data/module.config ]; then
+        cat /data/module.config
+    fi
+    printf 'Command executing /usr/bin/firebolt-native'
+    printf ' %s' "$@"
+    echo
+    echo "____________________________________________________________________________"
+} >"${LOG}" 2>&1
+
+/usr/bin/firebolt-native "$@" >>"${LOG}" 2>&1
+status=$?
+cat "${LOG}"
+echo "firebolt-native-service: firebolt-native exited with status ${status}, output in ${LOG}"
+
+sleep 30
+
+exit "${status}"

@@ -1,0 +1,17 @@
+{
+  "id": "com.rdkcentral.fireboltnative",
+  "version": "auto",
+  "name": "firebolt-native",
+  "packageType": "application",
+  "entryPoint": "/usr/bin/firebolt-native-service",
+  "dependencies": {
+    "com.rdkcentral.base": "0.5.0"
+  },
+  "permissions": [
+    "urn:rdk:permission:firebolt",
+    "urn:rdk:permission:thunder",
+    "urn:rdk:permission:internet"
+  ],
+  "configuration": {
+  }
+}
